@@ -1,0 +1,172 @@
+version: '3.8'
+
+services:
+  # Redis for Celery broker
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    networks:
+      - microservices
+
+  # MongoDB for progress tracking
+  mongodb:
+    image: mongo:6.0
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: madness
+      MONGO_INITDB_ROOT_PASSWORD: password123
+      MONGO_INITDB_DATABASE: subtitles_db
+    volumes:
+      - mongodb_data:/data/db
+      - ./scripts/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+    networks:
+      - microservices
+
+  # API Gateway
+  api-gateway:
+    build: 
+      context: ./services/api-gateway
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      - ADMIN_USERNAME=${ADMIN_USERNAME}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD}
+    volumes:
+      - ./shared:/app/shared
+    depends_on:
+      - transcription-service
+      - synopsis-service
+      - job-service
+      - file-service
+    networks:
+      - microservices
+    restart: unless-stopped
+
+  # Transcription Service
+  transcription-service:
+    build: 
+      context: ./services/transcription-service
+      dockerfile: Dockerfile
+    ports:
+      - "8001:8001"
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - MAX_FILE_SIZE=524288000
+      - CLEANUP_AFTER_HOURS=24
+    volumes:
+      - ./shared:/app/shared
+      - shared_data:/app/shared_data
+    networks:
+      - microservices
+    restart: unless-stopped
+
+  # Synopsis Service
+  synopsis-service:
+    build: 
+      context: ./services/synopsis-service
+      dockerfile: Dockerfile
+    ports:
+      - "8002:8002"
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+    volumes:
+      - ./shared:/app/shared
+      - shared_data:/app/shared_data
+    networks:
+      - microservices
+    restart: unless-stopped
+
+  # Job Service
+  job-service:
+    build: 
+      context: ./services/job-service
+      dockerfile: Dockerfile
+    ports:
+      - "8003:8003"
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - MONGODB_URL=mongodb://admin:password123@mongodb:27017/subtitles_db?authSource=admin
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    volumes:
+      - ./shared:/app/shared
+      - shared_data:/app/shared_data
+    depends_on:
+      - redis
+      - mongodb
+    networks:
+      - microservices
+    restart: unless-stopped
+
+  # File Service
+  file-service:
+    build: 
+      context: ./services/file-service
+      dockerfile: Dockerfile
+    ports:
+      - "8004:8004"
+    environment:
+      - MONGODB_URL=mongodb://admin:password123@mongodb:27017/subtitles_db?authSource=admin
+    volumes:
+      - ./shared:/app/shared
+      - shared_data:/app/shared_data
+    depends_on:
+      - mongodb
+    networks:
+      - microservices
+    restart: unless-stopped
+
+  # Celery Worker (CPU optimized)
+  celery-worker:
+    build: 
+      context: ./services/job-service
+      dockerfile: Dockerfile
+    command: celery -A src.workers.celery_worker.celery worker --loglevel=info --concurrency=2 --pool=threads
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - MONGODB_URL=mongodb://admin:password123@mongodb:27017/subtitles_db?authSource=admin
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    volumes:
+      - ./shared:/app/shared
+      - shared_data:/app/shared_data
+    depends_on:
+      - redis
+      - mongodb
+      - transcription-service
+      - synopsis-service
+    networks:
+      - microservices
+    restart: unless-stopped
+
+  # Frontend (unchanged)
+  frontend:
+    build: 
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "8501:8501"
+    environment:
+      - API_BASE_URL=http://api-gateway:8000
+    depends_on:
+      - api-gateway
+    networks:
+      - microservices
+    restart: unless-stopped
+
+networks:
+  microservices:
+    driver: bridge
+
+volumes:
+  redis_data:
+  mongodb_data:
+  shared_data:
